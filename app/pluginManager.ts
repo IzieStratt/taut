@@ -376,6 +376,8 @@ function createScopedAPI(
     glass: glass && {
       /** shows `layer` as this plugin's glass in place of its last one */
       set: (layer: GlassLayer | null) => {
+        // a stopped plugin's late frame must not put its glass back
+        if (scope.signal.aborted) return () => {}
         const dispose = glass.set(`plugin:${id}`, layer)
         // tracked once, since glass can change every frame
         if (!glassTracked) {
