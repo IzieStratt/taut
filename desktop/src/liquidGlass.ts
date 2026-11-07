@@ -1,6 +1,8 @@
 // Taut Desktop Liquid Glass: panes of native glass under a window's page, macOS 26+ only (see liquid-glass/glass.mm)
 
 import { createRequire } from 'node:module'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { BrowserWindow, ipcMain, type WebContents } from 'electron'
 import type { TautGlassLayer } from '../../shared/TautBridge'
 
@@ -15,7 +17,11 @@ type Native = {
 const native: Native | null = (() => {
   if (process.platform !== 'darwin') return null
   try {
-    return createRequire(import.meta.url)('./glass.node')
+    // a packaged app keeps native modules outside the asar archive, where they can't be loaded from
+    const dir = path
+      .dirname(fileURLToPath(import.meta.url))
+      .replace('app.asar', 'app.asar.unpacked')
+    return createRequire(import.meta.url)(path.join(dir, 'glass.node'))
   } catch (err) {
     console.error('[Taut] Failed to load glass.node:', err)
     return null
