@@ -191,7 +191,6 @@ function startSlack(slackAsarPath: string) {
     resetStaleMacPermissions()
     requestNotificationPermission()
     setupSession(realResourcesPath)
-    setupLiquidGlass()
     startAutoUpdate()
 
     if (process.env.TAUT_REACT_DEVTOOLS !== '1') return
@@ -227,6 +226,7 @@ function startSlack(slackAsarPath: string) {
       setAppUrl: (url: string) => savePrefs({ appUrl: url }),
     }
   )
+  setupLiquidGlass()
 
   const slackArgUrl = process.argv.find((a) => a.startsWith('slack://'))
   if (slackArgUrl) {

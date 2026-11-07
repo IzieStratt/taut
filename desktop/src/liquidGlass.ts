@@ -1,161 +1,79 @@
-// Taut Desktop Liquid Glass: hosts the native NSGlassEffectViews a plugin asks for under or over a see-through window
+// Taut Desktop Liquid Glass: panes of native glass under a window's page, macOS 26+ only (see liquid-glass/glass.mm)
 
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
-import { BrowserWindow, ipcMain } from 'electron'
-import { getLiquidGlass, savePrefs } from './prefs.js'
-
-export type GlassShape = {
-  id: number
-  x: number
-  y: number
-  w: number
-  h: number
-  /** flat ops in the shape's own coordinates, see liquid-glass/glass.mm */
-  path?: number[]
-  tint?: [number, number, number, number]
-  clear?: boolean
-  /** over the page instead of under it */
-  above?: boolean
-  /** a custom outline, drawn on its own instead of inside the merging container */
-  shaped?: boolean
-  /** corner radius of a plain rounded rectangle */
-  radius?: number
-  /** moves with no animation, for pieces the page already eases itself */
-  snap?: boolean
-}
-
-export type GlassOptions = {
-  /** glass closer than this merges, in points */
-  spacing?: number
-  /** fade and glide pieces in and out */
-  animate?: boolean
-  /** only add or move the shapes sent, leave the others */
-  partial?: boolean
-}
-
-export type GlassState = {
-  /** macOS with the native module loaded */
-  supported: boolean
-  /** the windows were made see-through at launch, which only the preference does */
-  ready: boolean
-}
+import { createRequire } from 'node:module'
+import { BrowserWindow, ipcMain, type WebContents } from 'electron'
+import type { TautGlassLayer } from '../../shared/TautBridge'
 
 type Native = {
-  setShapes: (
+  supported(): boolean
+  setGlass(
     handle: Buffer,
-    shapes: GlassShape[],
-    options: GlassOptions
-  ) => string
-  prepareWindow: (handle: Buffer) => void
+    layer: (TautGlassLayer & { scale: number }) | null
+  ): boolean
 }
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url))
-
-let native: Native | null | undefined
-function loadNative(): Native | null {
-  if (native !== undefined) return native
-  native = null
-  if (process.platform !== 'darwin') return native
-  const file = `glass-${process.arch === 'arm64' ? 'arm64' : 'x86_64'}.node`
-  // a packaged app keeps native modules outside the asar archive
-  const dir = __dirname.replace('app.asar', 'app.asar.unpacked')
+const native: Native | null = (() => {
+  if (process.platform !== 'darwin') return null
   try {
-    const mod = { exports: {} as unknown }
-    process.dlopen(mod, path.join(dir, file))
-    native = mod.exports as Native
+    return createRequire(import.meta.url)('./glass.node')
   } catch (err) {
-    console.warn('[Taut] Liquid Glass unavailable:', (err as Error).message)
+    console.error('[Taut] Failed to load glass.node:', err)
+    return null
   }
-  return native
+})()
+
+/** windows showing glass, to how to put each back */
+const glassed = new WeakMap<BrowserWindow, () => void>()
+
+function takeWindow(win: BrowserWindow, sender: WebContents, lib: Native) {
+  // a reload drops the page that asked for it
+  const onNavigate = (
+    details: Electron.Event<Electron.WebContentsDidStartNavigationEventParams>
+  ) => {
+    if (details.isMainFrame && !details.isSameDocument) setGlass(sender, null)
+  }
+  let background = win.getBackgroundColor()
+  const setBackgroundColor = win.setBackgroundColor
+  glassed.set(win, () => {
+    sender.off('did-start-navigation', onNavigate)
+    delete (win as Partial<BrowserWindow>).setBackgroundColor
+    lib.setGlass(win.getNativeWindowHandle(), null)
+    win.setWindowButtonVisibility(true)
+    win.setBackgroundColor(background)
+    glassed.delete(win)
+  })
+  sender.on('did-start-navigation', onNavigate)
+  setBackgroundColor.call(win, '#00000000')
+  // slack repaints the window in its theme color as the theme loads or changes, so keep that for later
+  win.setBackgroundColor = (color) => {
+    background = color
+  }
 }
 
-let launchedWithGlass: boolean | undefined
-
-/**
- * whether windows are created see-through, which can't change once a window exists, so the preference is
- * read once at the first window and a change made while running only applies from the next launch
- */
-export function glassWindows(): boolean {
-  launchedWithGlass ??= process.platform === 'darwin' && getLiquidGlass()
-  return launchedWithGlass
-}
-
-const prepared = new WeakSet<BrowserWindow>()
-
-/** Chromium paints its own backdrop under the page and puts it back on navigation, so the override is reapplied */
-function keepPageTransparent(win: BrowserWindow) {
-  const { webContents } = win
-  const apply = () => {
-    if (webContents.isDestroyed()) return
-    try {
-      if (!webContents.debugger.isAttached()) webContents.debugger.attach('1.3')
-      webContents.debugger
-        .sendCommand('Emulation.setDefaultBackgroundColorOverride', {
-          color: { r: 0, g: 0, b: 0, a: 0 },
-        })
-        .catch(() => {})
-    } catch (err) {
-      console.warn(
-        '[Taut] Liquid Glass transparency failed:',
-        (err as Error).message
-      )
+/** shows `layer` in the window showing `sender`, or puts the window back as it was when null */
+function setGlass(sender: WebContents, layer: TautGlassLayer | null) {
+  const win = BrowserWindow.fromWebContents(sender)
+  if (!native || !win || win.isDestroyed()) return
+  try {
+    if (!layer) {
+      glassed.get(win)?.()
+      return
     }
+    if (!glassed.has(win)) takeWindow(win, sender, native)
+    // the page lays out in css pixels, which zoom scales into window points
+    native.setGlass(win.getNativeWindowHandle(), {
+      ...layer,
+      scale: sender.getZoomFactor(),
+    })
+    win.setWindowButtonVisibility(!layer.hideWindowButtons)
+  } catch (err) {
+    console.error('[Taut] Liquid Glass failed:', err)
   }
-  apply()
-  for (const event of [
-    'did-finish-load',
-    'did-navigate',
-    'did-navigate-in-page',
-    'dom-ready',
-  ] as const) {
-    webContents.on(event as 'did-finish-load', apply)
-  }
-  win.on('focus', apply)
-  win.on('resize', apply)
 }
 
 export function setupLiquidGlass() {
-  ipcMain.handle(
-    'taut:glass-state',
-    (): GlassState => ({
-      supported: loadNative() !== null,
-      ready: glassWindows(),
-    })
-  )
-
-  // the windows that already exist can't become see-through, so this applies from the next launch
-  ipcMain.handle('taut:glass-enable', async (_, on: boolean) => {
-    await savePrefs({ liquidGlass: on })
-    return glassWindows() !== on
-  })
-
-  ipcMain.on('taut:glass-chrome', (event, hide: boolean) => {
-    const win = BrowserWindow.fromWebContents(event.sender)
-    if (win && !win.isDestroyed() && process.platform === 'darwin') {
-      win.setWindowButtonVisibility(!hide)
-    }
-  })
-
-  ipcMain.on(
-    'taut:glass-set',
-    (event, shapes: GlassShape[] | null, options?: GlassOptions) => {
-      const lib = loadNative()
-      const win = BrowserWindow.fromWebContents(event.sender)
-      if (!lib || !win || win.isDestroyed() || !glassWindows()) return
-      try {
-        const handle = win.getNativeWindowHandle()
-        if (!prepared.has(win)) {
-          prepared.add(win)
-          lib.prepareWindow(handle)
-          win.setBackgroundColor('#00000000')
-          keepPageTransparent(win)
-          win.once('closed', () => prepared.delete(win))
-        }
-        lib.setShapes(handle, shapes ?? [], options ?? {})
-      } catch (err) {
-        console.warn('[Taut] Liquid Glass failed:', (err as Error).message)
-      }
-    }
+  ipcMain.handle('taut:glass-supported', () => native?.supported() ?? false)
+  ipcMain.on('taut:glass-set', (event, layer: TautGlassLayer | null) =>
+    setGlass(event.sender, layer)
   )
 }

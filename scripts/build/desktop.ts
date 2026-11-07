@@ -52,12 +52,7 @@ async function stageLiquidGlass() {
     return
   }
   execFileSync('sh', [path.join(dir, 'build.sh')], { stdio: 'inherit' })
-  for (const arch of ['arm64', 'x86_64']) {
-    await cp(
-      path.join(dir, `glass-${arch}.node`),
-      path.join(STAGE, `glass-${arch}.node`)
-    )
-  }
+  await cp(path.join(dir, 'glass.node'), path.join(STAGE, 'glass.node'))
 }
 
 export async function buildDesktopJs(
@@ -153,7 +148,7 @@ function makeConfig(
     electronVersion: versions.electron,
     asar: true,
     // a native module can't be loaded from inside the archive
-    asarUnpack: ['build/app/glass-*.node'],
+    asarUnpack: ['build/app/glass.node'],
     npmRebuild: false,
     nodeGypRebuild: false,
     directories: { output: path.join(BUILD_ROOT, 'builder', variant) },

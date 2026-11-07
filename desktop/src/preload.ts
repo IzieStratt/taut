@@ -1,6 +1,10 @@
 // Taut Desktop Preload
 
-import type { TautBridge, TautInstall } from '../../shared/TautBridge'
+import type {
+  TautBridge,
+  TautGlassLayer,
+  TautInstall,
+} from '../../shared/TautBridge'
 import type { RpcArgs, RpcMethod, RpcResult, SerialFetchInit } from './rpc'
 
 declare const __TAUT_LOADER_VERSION__: string
@@ -14,6 +18,9 @@ const origPreloadPromise = ipcRenderer.invoke(
 const origHtmlPromise = fetch(location.href).then((r) => r.text())
 const tautUrlPromise = ipcRenderer.invoke('taut:get-app-url') as Promise<string>
 const pathsPromise = ipcRenderer.invoke('taut:get-paths')
+const glassPromise = (
+  ipcRenderer.invoke('taut:glass-supported') as Promise<boolean>
+).catch(() => false)
 const installPromise = (
   ipcRenderer.invoke('taut:get-install') as Promise<TautInstall>
 ).catch(() => undefined)
@@ -61,6 +68,7 @@ if (isClientPage) {
 
   const paths = await pathsPromise
   const install = await installPromise
+  const glass = await glassPromise
 
   const call = <M extends RpcMethod>(
     method: M,
@@ -129,13 +137,14 @@ if (isClientPage) {
       clear: () => call('blobClear', [namespace]).catch(() => false),
     }),
 
-    glass: {
-      state: () => ipcRenderer.invoke('taut:glass-state'),
-      enable: (on: boolean) => ipcRenderer.invoke('taut:glass-enable', on),
-      chrome: (hide: boolean) => ipcRenderer.send('taut:glass-chrome', hide),
-      set: (shapes: unknown[] | null, options?: object) =>
-        ipcRenderer.send('taut:glass-set', shapes, options),
-    },
+    ...(glass
+      ? {
+          glass: {
+            set: (layer: TautGlassLayer | null) =>
+              ipcRenderer.send('taut:glass-set', layer),
+          },
+        }
+      : {}),
 
     start: () => ipcRenderer.invoke('taut:setup-watchers'),
 

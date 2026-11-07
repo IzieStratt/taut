@@ -12,7 +12,7 @@ import { AccountSwitcher } from './api/accountSwitcher'
 import { bindCache } from './api/cache'
 import { setStyle } from './api/css'
 import { elementsAPIPromise } from './api/elements'
-import { glassAPI } from './api/glass'
+import { Glass, type GlassLayer } from './api/glass'
 import { menuAPIPromise } from './api/menu'
 import {
   dialogHelpersFor,
@@ -158,7 +158,8 @@ async function makeBaseTautAPI(bridge: NormalizedBridge) {
     menu: await menuAPIPromise,
     elements: await elementsAPIPromise,
     preferences,
-    glass: glassAPI(bridge),
+    /** null where the loader can't draw it (only desktop on macOS 26+ can) */
+    glass: bridge.glass ? new Glass(bridge.glass.set) : null,
     commonModules: {
       react: await reactPromise,
     },
@@ -283,29 +284,6 @@ function joinBlobStores(parts: Record<string, BlobStore>): BlobStore {
 }
 
 /** a plugin's `this.api`, registrations undone when it stops and storage scoped to its id */
-/** glass and the hidden window buttons are put back as they were when the plugin stops */
-function scopedGlass(glass: BaseTautAPI['glass'], scope: PluginScope) {
-  let shown = false
-  let buttons = false
-  return {
-    ...glass,
-    set: (...args: Parameters<typeof glass.set>) => {
-      if (!shown) {
-        shown = true
-        scope.track(() => glass.set(null))
-      }
-      glass.set(...args)
-    },
-    hideWindowButtons: (hide: boolean) => {
-      if (hide && !buttons) {
-        buttons = true
-        scope.track(() => glass.hideWindowButtons(false))
-      }
-      glass.hideWindowButtons(hide)
-    },
-  }
-}
-
 function createScopedAPI(
   base: BaseTautAPI,
   id: string,
@@ -318,6 +296,8 @@ function createScopedAPI(
     ((...args: Parameters<F>) => scope.track(fn(...args))) as F
   const experiments = new ForcedExperiments()
   scope.track(experiments.dispose)
+  const glass = base.glass
+  let glassTracked = false
   const openModal = (options: OpenModalOptions): ModalHandle | null => {
     if (scope.signal.aborted) return null
     let open = true
@@ -393,7 +373,18 @@ function createScopedAPI(
       ...base.preferences,
       addTab: tracked(base.preferences.addTab),
     },
-    glass: scopedGlass(base.glass, scope),
+    glass: glass && {
+      /** shows `layer` as this plugin's glass in place of its last one */
+      set: (layer: GlassLayer | null) => {
+        const dispose = glass.set(`plugin:${id}`, layer)
+        // tracked once, since glass can change every frame
+        if (!glassTracked) {
+          glassTracked = true
+          scope.track(() => glass.set(`plugin:${id}`, null))
+        }
+        return dispose
+      },
+    },
     sharedFrom: <T>(pluginId: string, key: string) => {
       const handle = base.sharedFrom<T>(pluginId, key)
       return { ...handle, subscribe: tracked(handle.subscribe) }

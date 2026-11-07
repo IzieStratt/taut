@@ -54,6 +54,38 @@ export type TautInstall = {
 
 export type Unsubscribe = () => void
 
+/** distances from the window's top, right, bottom and left edges, in page pixels */
+export type TautGlassInsets = [number, number, number, number]
+
+/** a pane of Liquid Glass pinned to the window's edges, so it follows the window as it resizes */
+export type TautGlassPane = {
+  insets: TautGlassInsets
+  /** corner radius */
+  radius?: number
+  /** a rounded rectangle cut out of the pane, also inset from the window's edges */
+  hole?: { insets: TautGlassInsets; radius?: number }
+  /** `clear` frosts less than `regular` */
+  style?: 'regular' | 'clear'
+  /** NSGlassEffectView's private `_variant`, left alone when missing */
+  variant?: number
+  /** r, g, b (0 to 255) and alpha (0 to 1) */
+  tint?: [number, number, number, number]
+  /** a color drawn under the glass, which the glass refracts, as r, g, b (0 to 255) and alpha (0 to 1) */
+  under?: [number, number, number, number]
+  /** the light or dark glass material, the window's when missing */
+  appearance?: 'light' | 'dark'
+}
+
+/** all the Liquid Glass in a window */
+export type TautGlassLayer = {
+  /** bottom to top, all under the page */
+  panes?: TautGlassPane[]
+  /** hides the window's close, minimize and zoom buttons */
+  hideWindowButtons?: boolean
+  /** keeps the glass (and the window buttons) drawn as focused while the window isn't, where macOS would draw it flat and gray */
+  keepActive?: boolean
+}
+
 /** string key/value store scoped to a namespace */
 export type BlobStore = {
   list(): Promise<string[]>
@@ -113,12 +145,10 @@ export type TautBridge = {
   /** awaited once before the app reads config (desktop starts its file watchers, the userscript seeds user.css) */
   start(): Promise<void>
 
-  /** native Liquid Glass, desktop on macOS only, see app/api/glass.ts */
+  /** native Liquid Glass in the page's window, only offered on desktop on macOS 26+ */
   glass?: {
-    state(): Promise<{ supported: boolean; ready: boolean }>
-    enable(on: boolean): Promise<boolean>
-    chrome(hide: boolean): void
-    set(shapes: unknown[] | null, options?: object): void
+    /** shows `layer`, or puts the window back as it was when null (the page clears its own backgrounds to see glass under it) */
+    set(layer: TautGlassLayer | null): void
   }
 
   readConfigText(): Promise<string>

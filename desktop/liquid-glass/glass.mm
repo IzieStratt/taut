@@ -1,78 +1,131 @@
-// Native Liquid Glass for Taut Desktop (it finds NSGlassEffectView by name at runtime, so it builds with any recent SDK): hosts one NSGlassEffectView per page surface under a transparent Electron window
+// Native Liquid Glass for Taut Desktop: makes an Electron window see-through and puts panes of NSGlassEffectView behind its page, macOS 26+
 //
-// setShapes(windowHandle, shapes) takes every surface at once and diffs by id.
-//   shape = { id, x, y, w, h, path: number[], tint?: [r,g,b,a], clear?: boolean, above?: boolean }
-// `above` puts the glass over the page, where it bends and highlights what Slack draws under it, and clicks pass through
-// x, y, w, h are in points from the window content's top-left. `path` is in the
-// surface's own coordinates (0,0 is its top-left) as a flat list of ops:
-//   0 x y            move to
-//   1 x y            line to
-//   2 x1 y1 x2 y2 x y   cubic curve to
-//   3                close
-// so a surface can be any shape, not just a rounded rectangle.
+// setGlass(windowHandle, layer) shows `layer`, or puts the window back as it was when `layer` is null.
+//   layer = { panes: pane[], scale?, keepActive? }, panes bottom to top
+//   pane = { insets: [top, right, bottom, left], radius?, hole?: { insets, radius? },
+//            style?: 'regular' | 'clear', variant?, tint?: [r,g,b,a], under?: [r,g,b,a], appearance?: 'light' | 'dark' }
+// Insets are page pixels from the window's edges (times `scale`), so a pane follows the window as it resizes
+// with no help from the page. `hole` cuts a rounded rectangle out of the pane, also inset from the window.
+// `appearance` picks the light or dark glass material for that pane, the window's when missing.
+// `under` is a color drawn under the glass, which the glass then refracts. `variant` is NSGlassEffectView's
+// private `_variant`, skipped when it's missing. `keepActive` keeps the glass's focused look while the window
+// isn't focused, where it would otherwise draw flat and untinted (it uses AppKit's private `_hasActiveAppearance`).
 
 #include <node_api.h>
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 #include <map>
-#include <vector>
 
-static const void* kGlassViewsKey = &kGlassViewsKey;
+static const void* kGlassStateKey = &kGlassStateKey;
 
-// a plain view that is never hit, for glass that should only be looked at
-@interface TautPassThroughView : NSView
+static const void* kKeepActiveKey = &kKeepActiveKey;
+/** `_hasActiveAppearance` as each window class had it */
+static std::map<Method, IMP> gHasActiveAppearance;
+
+static BOOL TautHasActiveAppearance(id self, SEL _cmd) {
+  if ([objc_getAssociatedObject(self, kKeepActiveKey) boolValue]) return YES;
+  IMP original = gHasActiveAppearance[class_getInstanceMethod(object_getClass(self), _cmd)];
+  return ((BOOL (*)(id, SEL))original)(self, _cmd);
+}
+
+// glass only keeps its tint and depth while its window has the active appearance, which AppKit decides
+// from focus, so a window with keepActive answers yes (window buttons included) while focus itself is untouched
+static void KeepActive(NSWindow* window, BOOL keep) {
+  SEL selector = NSSelectorFromString(@"_hasActiveAppearance");
+  Method method = class_getInstanceMethod(object_getClass(window), selector);
+  if (!method) return;
+  if (!gHasActiveAppearance.count(method))
+    gHasActiveAppearance[method] = method_setImplementation(method, (IMP)TautHasActiveAppearance);
+  if ([objc_getAssociatedObject(window, kKeepActiveKey) boolValue] == keep) return;
+  objc_setAssociatedObject(window, kKeepActiveKey, @(keep), OBJC_ASSOCIATION_RETAIN);
+  SEL refresh = NSSelectorFromString(@"_sendForcedWindowChangedKeyState");
+  if ([window respondsToSelector:refresh]) ((void (*)(id, SEL))objc_msgSend)(window, refresh);
+}
+
+/** one pane of glass and the color under it, pinned to the window's edges and clipped to its shape */
+@interface TautPaneView : NSView
+@property NSEdgeInsets insets;
+@property CGFloat radius;
+@property BOOL hasHole;
+@property NSEdgeInsets holeInsets;
+@property CGFloat holeRadius;
+@property(strong) NSView* under;
+@property(strong) NSView* glass;
 @end
-@implementation TautPassThroughView
+
+@implementation TautPaneView
 - (NSView*)hitTest:(NSPoint)point {
   return nil;
+}
+
+// autoresizing changes the frame without always asking for layout, so the mask follows the size directly
+- (void)setFrameSize:(NSSize)size {
+  [super setFrameSize:size];
+  [self updateMask];
+}
+
+- (void)layout {
+  [super layout];
+  [self updateMask];
+}
+
+- (void)updateMask {
+  NSSize window = self.superview.bounds.size;
+  NSRect bounds = self.bounds;
+  CGMutablePathRef path = CGPathCreateMutable();
+  CGFloat r = MIN(self.radius, MIN(bounds.size.width, bounds.size.height) / 2);
+  CGPathAddRoundedRect(path, nil, bounds, r, r);
+  if (self.hasHole) {
+    // the hole's insets are from the window, this view's coordinates start at its own inset
+    NSRect hole = NSMakeRect(self.holeInsets.left - self.insets.left,
+                             self.holeInsets.bottom - self.insets.bottom,
+                             window.width - self.holeInsets.left - self.holeInsets.right,
+                             window.height - self.holeInsets.top - self.holeInsets.bottom);
+    if (hole.size.width > 0 && hole.size.height > 0) {
+      CGFloat hr = MIN(self.holeRadius, MIN(hole.size.width, hole.size.height) / 2);
+      CGPathAddRoundedRect(path, nil, hole, hr, hr);
+    }
+  }
+  CAShapeLayer* mask = (CAShapeLayer*)self.layer.mask;
+  if (![mask isKindOfClass:CAShapeLayer.class]) {
+    mask = [CAShapeLayer layer];
+    mask.fillRule = kCAFillRuleEvenOdd;
+    self.layer.mask = mask;
+  }
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+  mask.frame = bounds;
+  mask.path = path;
+  [CATransaction commit];
+  CGPathRelease(path);
 }
 @end
 
 @interface TautGlassState : NSObject
-@property(strong) NSMutableDictionary<NSNumber*, NSView*>* views;
-@property(strong) NSView* container;
-@property(strong) NSView* holder;
-@property(strong) NSView* aboveContainer;
-@property(strong) NSView* aboveHolder;
-@property(strong) NSMutableDictionary<NSNumber*, NSNumber*>* modes;
-@property(strong) NSView* shapedHolder;
-@property(strong) NSView* shapedAboveHolder;
+@property(strong) NSMutableArray<TautPaneView*>* panes;
+@property(strong) NSColor* windowBackground;
 @end
 @implementation TautGlassState
 - (instancetype)init {
-  if ((self = [super init])) _views = [NSMutableDictionary new];
+  if ((self = [super init])) _panes = [NSMutableArray new];
   return self;
 }
 @end
 
-// glass above the page must never take a click, so it gets a container that is invisible to hit testing
-static Class PassThroughContainerClass(Class base) {
-  static Class cls = nil;
-  if (cls) return cls;
-  cls = objc_allocateClassPair(base, "TautPassThroughGlassContainer", 0);
-  if (!cls) return base;
-  IMP imp = imp_implementationWithBlock(^NSView*(id self, NSPoint point) { return nil; });
-  class_addMethod(cls, @selector(hitTest:), imp, "@@:{CGPoint=dd}");
-  objc_registerClassPair(cls);
-  return cls;
-}
-
-static void BuildLayer(NSView* content, Class containerClass, BOOL above, NSView** containerOut,
-                       NSView** holderOut) {
-  NSView* holder = [[NSView alloc] initWithFrame:content.bounds];
-  holder.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-  NSView* container = nil;
-  if (containerClass) {
-    Class cls = above ? PassThroughContainerClass(containerClass) : containerClass;
-    container = [[cls alloc] initWithFrame:content.bounds];
-    container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [container setValue:holder forKey:@"contentView"];
+// macos 26 draws the window background with an effect view beside the content view, which glass behind the page would only refract
+static void ShowWindowBackground(NSView* content, TautGlassState* state, bool show) {
+  NSWindow* window = content.window;
+  for (NSView* view in content.superview.subviews)
+    if ([view isKindOfClass:NSVisualEffectView.class]) view.hidden = !show;
+  if (show) {
+    if (state.windowBackground) window.backgroundColor = state.windowBackground;
+  } else {
+    state.windowBackground = window.backgroundColor;
+    window.backgroundColor = NSColor.clearColor;
   }
-  NSView* root = container ?: holder;
-  [content addSubview:root positioned:above ? NSWindowAbove : NSWindowBelow relativeTo:nil];
-  *containerOut = container;
-  *holderOut = holder;
+  window.opaque = show;
 }
 
 static napi_value Throw(napi_env env, const char* message) {
@@ -80,11 +133,9 @@ static napi_value Throw(napi_env env, const char* message) {
   return nullptr;
 }
 
-static double NumberAt(napi_env env, napi_value array, uint32_t i) {
-  napi_value item;
-  double out = 0;
-  if (napi_get_element(env, array, i, &item) == napi_ok)
-    napi_get_value_double(env, item, &out);
+static napi_value JsBool(napi_env env, bool value) {
+  napi_value out;
+  napi_get_boolean(env, value, &out);
   return out;
 }
 
@@ -96,18 +147,43 @@ static napi_value Prop(napi_env env, napi_value object, const char* name) {
   return (type == napi_undefined || type == napi_null) ? nullptr : out;
 }
 
-static double NumProp(napi_env env, napi_value object, const char* name) {
-  napi_value value = Prop(env, object, name);
+static double NumberAt(napi_env env, napi_value array, uint32_t i) {
+  napi_value item;
   double out = 0;
+  if (napi_get_element(env, array, i, &item) == napi_ok)
+    napi_get_value_double(env, item, &out);
+  return out;
+}
+
+static double NumProp(napi_env env, napi_value object, const char* name, double fallback) {
+  napi_value value = Prop(env, object, name);
+  double out = fallback;
   if (value) napi_get_value_double(env, value, &out);
   return out;
 }
 
-static bool BoolProp(napi_env env, napi_value object, const char* name) {
+static NSString* StringProp(napi_env env, napi_value object, const char* name) {
   napi_value value = Prop(env, object, name);
-  bool out = false;
-  if (value) napi_get_value_bool(env, value, &out);
-  return out;
+  char buffer[32] = "";
+  if (!value || napi_get_value_string_utf8(env, value, buffer, sizeof(buffer), nullptr) != napi_ok)
+    return nil;
+  return @(buffer);
+}
+
+static NSEdgeInsets InsetsProp(napi_env env, napi_value object, CGFloat scale) {
+  napi_value value = Prop(env, object, "insets");
+  if (!value) return NSEdgeInsetsZero;
+  return NSEdgeInsetsMake(NumberAt(env, value, 0) * scale, NumberAt(env, value, 3) * scale,
+                          NumberAt(env, value, 2) * scale, NumberAt(env, value, 1) * scale);
+}
+
+static NSColor* ColorProp(napi_env env, napi_value object, const char* name) {
+  napi_value value = Prop(env, object, name);
+  if (!value) return nil;
+  return [NSColor colorWithSRGBRed:NumberAt(env, value, 0) / 255.0
+                             green:NumberAt(env, value, 1) / 255.0
+                              blue:NumberAt(env, value, 2) / 255.0
+                             alpha:NumberAt(env, value, 3)];
 }
 
 static NSView* ContentViewFromHandle(napi_env env, napi_value handle) {
@@ -116,255 +192,142 @@ static NSView* ContentViewFromHandle(napi_env env, napi_value handle) {
   if (napi_get_buffer_info(env, handle, &data, &length) != napi_ok ||
       length < sizeof(void*))
     return nil;
-  return *reinterpret_cast<NSView* __strong*>(data);
+  return (__bridge NSView*)(*(void**)data);
 }
 
-static CGPathRef BuildPath(napi_env env, napi_value ops, CGFloat height) {
-  uint32_t count = 0;
-  napi_get_array_length(env, ops, &count);
-  CGMutablePathRef path = CGPathCreateMutable();
-  // the page's y runs down, AppKit's runs up
-  CGAffineTransform flip = CGAffineTransformMake(1, 0, 0, -1, 0, height);
-  uint32_t i = 0;
-  while (i < count) {
-    int op = (int)NumberAt(env, ops, i++);
-    switch (op) {
-      case 0:
-        if (i + 2 > count) goto done;
-        CGPathMoveToPoint(path, &flip, NumberAt(env, ops, i), NumberAt(env, ops, i + 1));
-        i += 2;
-        break;
-      case 1:
-        if (i + 2 > count) goto done;
-        CGPathAddLineToPoint(path, &flip, NumberAt(env, ops, i), NumberAt(env, ops, i + 1));
-        i += 2;
-        break;
-      case 2:
-        if (i + 6 > count) goto done;
-        CGPathAddCurveToPoint(path, &flip, NumberAt(env, ops, i), NumberAt(env, ops, i + 1),
-                              NumberAt(env, ops, i + 2), NumberAt(env, ops, i + 3),
-                              NumberAt(env, ops, i + 4), NumberAt(env, ops, i + 5));
-        i += 6;
-        break;
-      case 3:
-        CGPathCloseSubpath(path);
-        break;
-      default:
-        goto done;
-    }
+static void Release(NSView* content) {
+  TautGlassState* state = objc_getAssociatedObject(content, kGlassStateKey);
+  if (!state) return;
+  for (NSView* pane in state.panes) [pane removeFromSuperview];
+  ShowWindowBackground(content, state, true);
+  KeepActive(content.window, NO);
+  objc_setAssociatedObject(content, kGlassStateKey, nil, OBJC_ASSOCIATION_RETAIN);
+}
+
+API_AVAILABLE(macos(26.0))
+static TautPaneView* MakePane() {
+  TautPaneView* pane = [TautPaneView new];
+  pane.wantsLayer = YES;
+  // fixed distances to every edge, so AppKit resizes it with the window
+  pane.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+  pane.under = [NSView new];
+  pane.under.wantsLayer = YES;
+  pane.glass = [NSGlassEffectView new];
+  for (NSView* view in @[ pane.under, pane.glass ]) {
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [pane addSubview:view];
   }
-done:
-  return path;
+  return pane;
 }
 
-// makes the window see-through so the glass underneath is what shows where the page is transparent
-static napi_value PrepareWindow(napi_env env, napi_callback_info info) {
-  size_t argc = 1;
-  napi_value args[1];
-  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 1) return Throw(env, "prepareWindow(handle)");
-  NSView* content = ContentViewFromHandle(env, args[0]);
-  if (!content || !content.window) return Throw(env, "no window for handle");
-  NSWindow* window = content.window;
-  window.opaque = NO;
-  window.backgroundColor = NSColor.clearColor;
-  return nullptr;
-}
-
-static napi_value SetShapes(napi_env env, napi_callback_info info) {
-  size_t argc = 3;
-  napi_value args[3];
-  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
-  if (argc < 2) return Throw(env, "setShapes(handle, shapes, options?)");
-  napi_value options = argc > 2 ? args[2] : nullptr;
-  double spacing = 24;
-  BOOL animate = YES;
-  BOOL partial = NO;
-  if (options) {
-    napi_value pv = Prop(env, options, "partial");
-    if (pv) { bool b = false; napi_get_value_bool(env, pv, &b); partial = b; }
-    napi_value v = Prop(env, options, "spacing");
-    if (v) napi_get_value_double(env, v, &spacing);
-    napi_value a = Prop(env, options, "animate");
-    if (a) { bool b = true; napi_get_value_bool(env, a, &b); animate = b; }
+API_AVAILABLE(macos(26.0))
+static void ConfigurePane(napi_env env, TautPaneView* pane, napi_value spec, NSSize window, CGFloat scale) {
+  NSEdgeInsets insets = InsetsProp(env, spec, scale);
+  pane.insets = insets;
+  pane.radius = NumProp(env, spec, "radius", 0) * scale;
+  napi_value hole = Prop(env, spec, "hole");
+  pane.hasHole = hole != nullptr;
+  if (hole) {
+    pane.holeInsets = InsetsProp(env, hole, scale);
+    pane.holeRadius = NumProp(env, hole, "radius", 0) * scale;
   }
-  Class glassClass = NSClassFromString(@"NSGlassEffectView");
-  if (!glassClass) return Throw(env, "NSGlassEffectView needs macOS 26");
+  pane.frame = NSMakeRect(insets.left, insets.bottom, window.width - insets.left - insets.right,
+                          window.height - insets.top - insets.bottom);
+  pane.under.frame = pane.bounds;
+  pane.glass.frame = pane.bounds;
+  NSColor* under = ColorProp(env, spec, "under");
+  pane.under.layer.backgroundColor = under.CGColor;
+  pane.under.hidden = under == nil;
 
+  NSGlassEffectView* glass = (NSGlassEffectView*)pane.glass;
+  glass.style = [StringProp(env, spec, "style") isEqualToString:@"clear"]
+                    ? NSGlassEffectViewStyleClear
+                    : NSGlassEffectViewStyleRegular;
+  // private, so only applied when this macOS has it
+  double variant = NumProp(env, spec, "variant", -1);
+  if (variant >= 0 && [glass respondsToSelector:NSSelectorFromString(@"set_variant:")])
+    [glass setValue:@((NSInteger)variant) forKey:@"_variant"];
+  glass.tintColor = ColorProp(env, spec, "tint");
+  NSString* appearance = StringProp(env, spec, "appearance");
+  pane.appearance = [appearance isEqualToString:@"dark"]    ? [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua]
+                    : [appearance isEqualToString:@"light"] ? [NSAppearance appearanceNamed:NSAppearanceNameAqua]
+                                                            : nil;
+  [pane setNeedsLayout:YES];
+}
+
+API_AVAILABLE(macos(26.0)) static napi_value SetGlassOn(napi_env env, napi_value* args) {
   NSView* content = ContentViewFromHandle(env, args[0]);
-  if (!content) return Throw(env, "bad window handle");
+  if (!content.window) return Throw(env, "no window for handle");
 
-  uint32_t count = 0;
-  napi_get_array_length(env, args[1], &count);
+  napi_valuetype layerType;
+  napi_typeof(env, args[1], &layerType);
+  if (layerType != napi_object) {
+    Release(content);
+    return JsBool(env, true);
+  }
+  napi_value layer = args[1];
+  CGFloat scale = NumProp(env, layer, "scale", 1);
+  napi_value keepValue = Prop(env, layer, "keepActive");
+  bool keepActive = false;
+  if (keepValue) napi_get_value_bool(env, keepValue, &keepActive);
 
-  TautGlassState* state = objc_getAssociatedObject(content, kGlassViewsKey);
+  TautGlassState* state = objc_getAssociatedObject(content, kGlassStateKey);
   if (!state) {
     state = [TautGlassState new];
-    objc_setAssociatedObject(content, kGlassViewsKey, state, OBJC_ASSOCIATION_RETAIN);
+    objc_setAssociatedObject(content, kGlassStateKey, state, OBJC_ASSOCIATION_RETAIN);
+    ShowWindowBackground(content, state, false);
   }
 
-  // Slack sets its own window color whenever its theme changes
-  if (content.window) {
-    content.window.opaque = NO;
-    content.window.backgroundColor = NSColor.clearColor;
+  napi_value panes = Prop(env, layer, "panes");
+  uint32_t count = 0;
+  if (panes) napi_get_array_length(env, panes, &count);
+  while (state.panes.count > count) {
+    [state.panes.lastObject removeFromSuperview];
+    [state.panes removeLastObject];
   }
-
-  // one glass container per layer, so neighbouring glass merges and morphs like system Liquid Glass
-  Class containerClass = NSClassFromString(@"NSGlassEffectContainerView");
-  if (!state.holder) {
-    NSView *container, *holder;
-    BuildLayer(content, containerClass, NO, &container, &holder);
-    state.container = container;
-    state.holder = holder;
-  }
-  if (!state.aboveHolder) {
-    NSView *container, *holder;
-    BuildLayer(content, containerClass, YES, &container, &holder);
-    state.aboveContainer = container;
-    state.aboveHolder = holder;
-    state.modes = [NSMutableDictionary new];
-  }
-  // a glass container draws its members from their frames and ignores their shape masks, so pieces
-  // with a custom shape live in plain views of their own, where the mask is honored
-  if (!state.shapedHolder) {
-    NSView* below = [[TautPassThroughView alloc] initWithFrame:content.bounds];
-    below.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [content addSubview:below positioned:NSWindowBelow relativeTo:nil];
-    state.shapedHolder = below;
-    NSView* above = [[TautPassThroughView alloc] initWithFrame:content.bounds];
-    above.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    [content addSubview:above positioned:NSWindowAbove relativeTo:nil];
-    state.shapedAboveHolder = above;
-  }
-  // Electron adds views of its own, so the layers over the page are put back on top each time
-  NSView* aboveRoot = state.aboveContainer ?: state.aboveHolder;
-  [content addSubview:aboveRoot positioned:NSWindowAbove relativeTo:nil];
-  [content addSubview:state.shapedAboveHolder positioned:NSWindowAbove relativeTo:nil];
-  [state.container setValue:@(spacing) forKey:@"spacing"];
-  [state.aboveContainer setValue:@(spacing) forKey:@"spacing"];
-
-  NSMutableSet<NSNumber*>* seen = [NSMutableSet new];
-  CGFloat contentHeight = content.bounds.size.height;
+  while (state.panes.count < count) [state.panes addObject:MakePane()];
 
   [CATransaction begin];
   [CATransaction setDisableActions:YES];
-  for (uint32_t n = 0; n < count; n++) {
-    napi_value shape;
-    napi_get_element(env, args[1], n, &shape);
-    NSNumber* key = @((int)NumProp(env, shape, "id"));
-    [seen addObject:key];
-
-    CGFloat x = NumProp(env, shape, "x"), y = NumProp(env, shape, "y");
-    CGFloat w = NumProp(env, shape, "w"), h = NumProp(env, shape, "h");
-    if (w < 1 || h < 1) continue;
-    NSRect frame = content.isFlipped ? NSMakeRect(x, y, w, h)
-                                     : NSMakeRect(x, contentHeight - y - h, w, h);
-
-    BOOL above = BoolProp(env, shape, "above");
-    BOOL snap = BoolProp(env, shape, "snap");
-    BOOL shaped = BoolProp(env, shape, "shaped");
-    NSNumber* mode = @((above ? 1 : 0) | (shaped ? 2 : 0));
-    NSView* glass = state.views[key];
-    if (glass && ![state.modes[key] isEqual:mode]) {
-      [glass removeFromSuperview];
-      [state.views removeObjectForKey:key];
-      glass = nil;
-    }
-    state.modes[key] = mode;
-    if (!glass) {
-      glass = [[glassClass alloc] initWithFrame:frame];
-      glass.wantsLayer = YES;
-      glass.alphaValue = 0;
-      NSView* holder = shaped ? (above ? state.shapedAboveHolder : state.shapedHolder)
-                              : (above ? state.aboveHolder : state.holder);
-      [holder addSubview:glass];
-      state.views[key] = glass;
-      // only exists from macOS 27, where it makes the glass react to the pointer
-      if ([glass respondsToSelector:NSSelectorFromString(@"setEffectIsInteractive:")])
-        [glass setValue:@YES forKey:@"effectIsInteractive"];
-      if (animate && !snap) {
-        [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
-          ctx.duration = 0.35;
-          glass.animator.alphaValue = 1;
-        }];
-      } else {
-        glass.alphaValue = 1;
-      }
-    } else if (animate && !snap && !NSEqualRects(glass.frame, frame)) {
-      [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
-        ctx.duration = 0.22;
-        ctx.timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.9 :0.3 :1.0];
-        glass.animator.frame = frame;
-      }];
-    } else {
-      glass.frame = frame;
-    }
-
-    napi_value ops = Prop(env, shape, "path");
-    if (shaped && ops) {
-      CGPathRef path = BuildPath(env, ops, h);
-      CAShapeLayer* mask = [CAShapeLayer layer];
-      mask.path = path;
-      mask.frame = CGRectMake(0, 0, w, h);
-      glass.layer.mask = mask;
-      CGPathRelease(path);
-    } else {
-      glass.layer.mask = nil;
-      // inside a container the glass is a rounded rectangle, so its corners are what the page's element has
-      napi_value radius = Prop(env, shape, "radius");
-      if (radius) {
-        double r = 0;
-        napi_get_value_double(env, radius, &r);
-        [glass setValue:@(r) forKey:@"cornerRadius"];
-      }
-    }
-
-    napi_value tint = Prop(env, shape, "tint");
-    NSColor* color = nil;
-    if (tint) {
-      color = [NSColor colorWithSRGBRed:NumberAt(env, tint, 0) / 255.0
-                                  green:NumberAt(env, tint, 1) / 255.0
-                                   blue:NumberAt(env, tint, 2) / 255.0
-                                  alpha:NumberAt(env, tint, 3)];
-    }
-    // NSGlassEffectView is a macOS 26 class, so its properties are set by KVC
-    [glass setValue:color forKey:@"tintColor"];
-    [glass setValue:@(BoolProp(env, shape, "clear") ? 1 : 0) forKey:@"style"];
-  }
-
-  for (NSNumber* key in [state.views.allKeys copy]) {
-    if (partial || [seen containsObject:key]) continue;
-    NSView* gone = state.views[key];
-    [state.views removeObjectForKey:key];
-    [state.modes removeObjectForKey:key];
-    if (!animate) {
-      [gone removeFromSuperview];
-      continue;
-    }
-    [NSAnimationContext runAnimationGroup:^(NSAnimationContext* ctx) {
-      ctx.duration = 0.25;
-      gone.animator.alphaValue = 0;
-    } completionHandler:^{ [gone removeFromSuperview]; }];
+  // bottom to top, all under the page
+  NSView* below = nil;
+  for (uint32_t i = 0; i < count; i++) {
+    napi_value spec;
+    napi_get_element(env, panes, i, &spec);
+    TautPaneView* pane = state.panes[i];
+    ConfigurePane(env, pane, spec, content.bounds.size, scale);
+    if (below)
+      [content addSubview:pane positioned:NSWindowAbove relativeTo:below];
+    else
+      [content addSubview:pane positioned:NSWindowBelow relativeTo:nil];
+    below = pane;
   }
   [CATransaction commit];
-
-  NSMutableString* report = [NSMutableString string];
-  [report appendFormat:@"opaque=%d glass=%lu content=%@ subviews:", content.window.opaque,
-          (unsigned long)state.views.count, NSStringFromRect(content.frame)];
-  for (NSView* v in content.subviews)
-    [report appendFormat:@" %@%@", NSStringFromClass(v.class), NSStringFromRect(v.frame)];
-  napi_value out;
-  napi_create_string_utf8(env, report.UTF8String, NAPI_AUTO_LENGTH, &out);
-  return out;
+  KeepActive(content.window, keepActive);
+  return JsBool(env, true);
 }
 
-static napi_value Init(napi_env env, napi_value exports) {
-  napi_value fn;
-  napi_create_function(env, "setShapes", NAPI_AUTO_LENGTH, SetShapes, nullptr, &fn);
-  napi_set_named_property(env, exports, "setShapes", fn);
-  napi_create_function(env, "prepareWindow", NAPI_AUTO_LENGTH, PrepareWindow, nullptr, &fn);
-  napi_set_named_property(env, exports, "prepareWindow", fn);
+// supported(): whether this macOS has Liquid Glass
+static napi_value Supported(napi_env env, napi_callback_info info) {
+  if (@available(macOS 26.0, *)) return JsBool(env, true);
+  return JsBool(env, false);
+}
+
+// setGlass(handle, layer): handle is BrowserWindow.getNativeWindowHandle(), see the top of this file
+static napi_value SetGlass(napi_env env, napi_callback_info info) {
+  size_t argc = 2;
+  napi_value args[2];
+  napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+  if (argc < 2) return Throw(env, "setGlass(handle, layer)");
+  if (@available(macOS 26.0, *)) return SetGlassOn(env, args);
+  return Throw(env, "Liquid Glass needs macOS 26");
+}
+
+NAPI_MODULE_INIT() {
+  napi_property_descriptor props[] = {
+      {"supported", nullptr, Supported, nullptr, nullptr, nullptr, napi_default, nullptr},
+      {"setGlass", nullptr, SetGlass, nullptr, nullptr, nullptr, napi_default, nullptr},
+  };
+  napi_define_properties(env, exports, 2, props);
   return exports;
 }
-
-NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)
