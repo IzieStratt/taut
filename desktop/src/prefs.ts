@@ -16,6 +16,8 @@ function getPrefsPath(): string {
 }
 
 interface TautPrefs {
+  /** create windows see-through for native Liquid Glass, see liquidGlass.ts */
+  liquidGlass?: boolean
   appUrl?: string
   notifPrompted?: boolean
   signing?: string
@@ -50,4 +52,8 @@ export function getNotifPrompted(): boolean {
 
 export function getSigning(): string | undefined {
   return cached?.signing
+}
+
+export function getLiquidGlass(): boolean {
+  return cached?.liquidGlass ?? false
 }

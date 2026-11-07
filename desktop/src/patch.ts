@@ -6,6 +6,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import { app, ipcMain, Menu, MenuItem, shell } from 'electron'
 import { redirectNativeModules } from './nativeModules.js'
+import { getLiquidGlass } from './prefs.js'
 import { configDir } from './paths.js'
 import { checkForUpdates } from './updates.js'
 
@@ -189,6 +190,8 @@ export function applyPatches(slackAsarPath: string, tautPreloadPath: string) {
       }
       return new Target({
         ...opts,
+        // a window can only be see-through if it is created that way, which native Liquid Glass needs
+        ...(process.platform === 'darwin' && getLiquidGlass() ? { transparent: true, backgroundColor: '#00000000' } : {}),
         webPreferences: {
           ...opts.webPreferences,
           preload: tautPreloadPath,
