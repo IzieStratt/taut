@@ -43,10 +43,15 @@ function takeWindow(win: BrowserWindow, sender: WebContents, lib: Native) {
   glassed.set(win, () => {
     sender.off('did-start-navigation', onNavigate)
     delete (win as Partial<BrowserWindow>).setBackgroundColor
-    lib.setGlass(win.getNativeWindowHandle(), null)
+    // the window's own state first, so a native failure below can't leave its buttons hidden
     win.setWindowButtonVisibility(true)
     win.setBackgroundColor(background)
     glassed.delete(win)
+    try {
+      lib.setGlass(win.getNativeWindowHandle(), null)
+    } catch (err) {
+      console.error('[Taut] Failed to remove Liquid Glass:', err)
+    }
   })
   sender.on('did-start-navigation', onNavigate)
   setBackgroundColor.call(win, '#00000000')
